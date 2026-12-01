@@ -38,6 +38,16 @@
       "name": "aihc-documentation",
       "binding": "DOC_WORKFLOW",
       "class_name": "DocumentationWorkflow"
+    },
+    {
+      "name": "aihc-hackage-index",
+      "binding": "INDEX_WORKFLOW",
+      "class_name": "HackageIndexWorkflow"
     }
-  ]
+  ],
+  "triggers": {
+    "crons": [
+      "17 * * * *"
+    ]
+  }
 }

@@ -8,6 +8,9 @@ import { buildDocumentation, checkedDownload } from '../builder/runner.js';
 import { resolveDocumentationPlan } from './documentation-plan.js';
 import { getResult } from './documentation-api.js';
 import { canonical, digest, encode } from '../documentation/contract.js';
+import { startIndexSync } from './hackage-index-workflow.js';
+
+export { HackageIndexWorkflow } from './hackage-index-workflow.js';
 
 export class DocumentationWorkflow extends WorkflowEntrypoint {
   async run(event, step) {
@@ -61,5 +64,8 @@ export class DocumentationWorkflow extends WorkflowEntrypoint {
   }
 }
 
-// Only the Workflow binding can start work in this Worker.
-export default { fetch: () => new Response('Not found.', { status: 404 }) };
+// Only the Workflow binding and the Cron Trigger can start work in this Worker.
+export default {
+  fetch: () => new Response('Not found.', { status: 404 }),
+  scheduled: (controller, env, ctx) => ctx.waitUntil(startIndexSync(env, controller.scheduledTime)),
+};

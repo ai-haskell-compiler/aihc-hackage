@@ -4,6 +4,7 @@ The site is a Cloudflare Worker with static assets.
 The Worker renders the site pages and supplies the search, package, Cabal file, document, and import APIs.
 The static assets supply the stylesheet, the scripts, the fonts, and the shell page.
 D1 stores package versions and the search and dependency indexes.
+D1 also stores a copy of the Cabal files in the Hackage package index.
 R2 stores immutable Cabal files, JSON metadata, READMEs, and changelogs.
 
 ## Parser
@@ -27,6 +28,8 @@ The site contains imported versions only.
 Imports are public.
 The form requires an exact package name and numeric version.
 The Worker can download only Cabal files and package documents from `hackage.haskell.org`.
+The Worker reads the Cabal file from the copy of the Hackage index if the copy is recent.
+Otherwise, or if the copy does not contain the version, the Worker downloads the Cabal file from Hackage.
 It rejects redirects and files above one MiB.
 It checks the parsed name and version before any write.
 The request limit is ten imports per minute per IP address and Cloudflare location.
@@ -106,6 +109,60 @@ The README tab opens first if the README is available.
 Otherwise, the description tab opens first.
 `src/haddock.js` renders the Haddock markup in package descriptions as HTML text.
 A line that contains only a period starts a new paragraph.
+
+## Hackage index copy
+
+The site keeps a copy of the Hackage package index in D1.
+The copy decreases the number of requests to `hackage.haskell.org`.
+The index file `01-index.tar` contains each Cabal file revision and each `preferred-versions` file.
+In December 2026, the index contained about 203,000 Cabal files with a total size of 739 MB.
+About 1,300 Cabal files change each month.
+
+Hackage only adds entries to the end of `01-index.tar`.
+Thus, a sync reads only the bytes after the last saved entry.
+`src/hackage-index.js` contains the tar reader, the sync steps, and the read functions.
+
+The `hackage_cabal` table stores the bytes of each Cabal file revision as a BLOB.
+The bytes are not changed, because some Cabal files are not valid UTF-8.
+The revision is the number of earlier index entries for the same package version.
+The `index_offset` column contains the position of the entry in the index.
+This column is unique, so a repeated sync of the same bytes does not add rows.
+The `hackage_preferred` table stores the version range from each `preferred-versions` file.
+The `hackage_index_state` table stores the sync position, the index length, the sync time, and the sync lease.
+
+### Sync
+
+The documentation Workflow Worker has a Cron Trigger at 17 minutes after each hour.
+The trigger starts one `HackageIndexWorkflow` instance for each hour.
+The instance takes a lease in D1, so only one instance reads the index at a time.
+A lease stops after 15 minutes without progress.
+
+The instance reads the index length from `snapshot.json`, which is less than 1 KiB.
+If the index has no new entries, the instance stops.
+Otherwise, the instance requests the new bytes with HTTP range requests of at most 4 MiB.
+Each step writes the complete entries in one range and then saves the new position.
+The sync stops with an error if the index becomes shorter.
+
+The first sync reads the complete index of about 1 GB in about 250 steps.
+It does not need a separate script.
+After the first sync, a normal sync makes two small requests to Hackage.
+The data in the copy is at most about one hour old.
+
+### Use of the copy
+
+The copy is recent when a sync read the complete index during the last three hours.
+The planner, the import API, and the Cabal file proxy use only a recent copy.
+If the copy is not recent, they download the data from Hackage as before.
+Thus, a stopped sync does not give old data for more than three hours.
+
+The planner gets version lists from the `hackage_cabal` and `hackage_preferred` tables.
+A version in the preferred range has `normal` status.
+Other versions have `unpreferred` status.
+The index does not separate deprecated versions from unpreferred versions.
+The planner uses the two values in the same way.
+
+The copy does not contain READMEs, changelogs, or source archives.
+These files still come from Hackage.
 
 ## Statistics
 
@@ -305,6 +362,7 @@ The `hackage-get NAME-VERSION` shell command downloads a package source archive 
 It uses the Worker route `/hackage/package/NAME-VERSION/NAME-VERSION.tar.gz`.
 Hackage does not send CORS headers, so the browser cannot request it directly.
 The route accepts GET and HEAD requests for source archives and Cabal files only.
+The route supplies Cabal files from the recent copy of the Hackage index when possible.
 It rejects redirects and files above 64 MiB.
 It does not serve the Hackage index.
 
@@ -388,10 +446,11 @@ Repeated requests use the same instance.
 A replaced job rejects the result of an older instance.
 
 The Wasm solver returns a request for each missing package version list or Cabal file.
-The Workflow fetches that input from Hackage over HTTPS.
-It caches metadata for one hour and stores immutable copies in R2.
+The Workflow reads that input from the copy of the Hackage index in D1.
+If the copy is not recent, the Workflow fetches the input from Hackage over HTTPS and caches it for one hour.
+The Workflow stores immutable copies of the input in R2.
 It can resolve dependencies that are absent from the website catalogue.
-Neither the browser nor the Worker downloads the complete Hackage index.
+The browser does not download the complete Hackage index.
 
 Each job fixes its input files before another solver call.
 Successful steps retain their input hashes across retries.
@@ -445,6 +504,7 @@ The separate bundles keep the Wasm planner and verifier outside the site bundle.
 The Workflow bundle requires the Workers Paid plan.
 
 `npm run deploy` applies the D1 migrations, deploys the Workflow Worker, and deploys the site Worker.
+The Workflow Worker also has the hourly Cron Trigger for the Hackage index sync.
 No `DOC_RUNNER_TOKEN` or planner service environment is required.
 Cloudflare account credentials remain necessary for deployment through Wrangler or CI.
 Visitors receive only the limited upload ticket tokens.

@@ -81,6 +81,35 @@ test('The Worker proxies only package archives and Cabal files from Hackage.', a
   // The import tests count outbound requests.
   outboundCount = 0; outboundUrls.length = 0;
 });
+test('Imports and the Cabal proxy use a recent copy of the Hackage index.', async () => {
+  const indexed = source.replace('name: sample', 'name: indexed').replace('version: 1.2.0', 'version: 3.0.0');
+  await db.prepare(`INSERT INTO hackage_cabal (name, version, revision, index_offset, uploaded_at, sha256, cabal)
+    VALUES ('indexed', '3.0.0', 0, 0, 0, '', ?)`).bind(new TextEncoder().encode(indexed)).run();
+  try {
+    // An old copy is not used.
+    await db.prepare('UPDATE hackage_index_state SET synced_at=1').run();
+    outboundUrls.length = 0;
+    assert.equal((await mf.dispatchFetch('http://localhost/hackage/package/indexed-3.0.0/indexed.cabal')).status, 404);
+    assert.deepEqual(outboundUrls, ['https://hackage.haskell.org/package/indexed-3.0.0/indexed.cabal']);
+    await db.prepare('UPDATE hackage_index_state SET synced_at=?').bind(Math.floor(Date.now() / 1000)).run();
+    outboundUrls.length = 0;
+    const proxied = await mf.dispatchFetch('http://localhost/hackage/package/indexed-3.0.0/indexed.cabal');
+    assert.equal(proxied.status, 200);
+    assert.equal(await proxied.text(), indexed);
+    const imported = await request('/api/import', { name: 'indexed', version: '3.0.0' });
+    assert.equal(imported.status, 201, JSON.stringify(imported.data));
+    // Only the package documents come from Hackage.
+    assert.deepEqual(outboundUrls.sort(), ['https://hackage.haskell.org/package/indexed-3.0.0/changelog.txt', 'https://hackage.haskell.org/package/indexed-3.0.0/readme.txt']);
+    // A version that is newer than the copy comes from Hackage.
+    outboundUrls.length = 0;
+    assert.equal((await request('/api/import', { name: 'sample', version: '1.10.0' })).status, 201);
+    assert.ok(outboundUrls.includes('https://hackage.haskell.org/package/sample-1.10.0/sample.cabal'));
+  } finally {
+    await db.batch(['dependencies', 'package_documents', 'releases', 'hackage_cabal'].map(table => db.prepare(`DELETE FROM ${table} WHERE name IN ('indexed', 'sample')`)));
+    await db.prepare('UPDATE hackage_index_state SET synced_at=NULL').run();
+    outboundCount = 0; outboundUrls.length = 0;
+  }
+});
 
 test('The Worker imports Cabal source into R2 and D1.', async () => {
   try {
