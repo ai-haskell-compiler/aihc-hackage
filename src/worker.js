@@ -4,6 +4,7 @@ import { HttpError, json, limitedBytes } from './http.js';
 import { parseCabal } from './parser.js';
 import { contentDigest, importDocuments, documentMetadata } from './documents.js';
 import { loadStats } from './stats.js';
+import { indexCabal, indexReady } from './hackage-index.js';
 import { TAB_NAMES, cataloguePage, packagePage, statsPage, missingPackagePage, errorPage, sitemap, robots } from './pages.js';
 
 const MAX_CABAL = 1024 * 1024;
@@ -54,13 +55,18 @@ async function importPackage(request, env) {
   if (typeof version !== 'string') throw new HttpError(400, 'Enter a package version.');
   validateVersion(version);
   const sourceUrl = `https://hackage.haskell.org/package/${name}-${version}/${name}.cabal`;
-  const response = await fetch(sourceUrl, {
-    redirect: 'manual', signal: AbortSignal.timeout(15000),
-    headers: { Accept: 'text/plain', 'User-Agent': 'aihc-hackage/0.1 (https://hackage.aihc.app)' },
-  });
-  if (response.status === 404) throw new HttpError(404, 'Hackage does not have this package version.');
-  if (!response.ok) throw new HttpError(502, 'Hackage could not supply the Cabal file.');
-  const bytes = await limitedBytes(response, MAX_CABAL);
+  // Use the D1 copy of the Hackage index. Hackage supplies versions that are newer than the last sync.
+  let bytes = await indexReady(env) ? await indexCabal(env, name, version) : null;
+  if (bytes && bytes.length > MAX_CABAL) throw new HttpError(413, 'The file exceeds the size limit.');
+  if (!bytes) {
+    const response = await fetch(sourceUrl, {
+      redirect: 'manual', signal: AbortSignal.timeout(15000),
+      headers: { Accept: 'text/plain', 'User-Agent': 'aihc-hackage/0.1 (https://hackage.aihc.app)' },
+    });
+    if (response.status === 404) throw new HttpError(404, 'Hackage does not have this package version.');
+    if (!response.ok) throw new HttpError(502, 'Hackage could not supply the Cabal file.');
+    bytes = await limitedBytes(response, MAX_CABAL);
+  }
   let metadata;
   try { metadata = await parseCabal(bytes); }
   catch (error) { throw new HttpError(422, `The Cabal parser failed: ${error.message}`); }
@@ -231,9 +237,19 @@ async function renderPage(request, env, url, ctx) {
 
 // The browser shell cannot read Hackage directly, because Hackage does not send CORS headers.
 // This route gives the shell the source archive and the Cabal file of a package version.
-async function proxyHackage(request, url) {
+async function proxyHackage(request, url, env) {
   if (request.method !== 'GET' && request.method !== 'HEAD') throw new HttpError(405, 'This method is not available.');
-  if (!PROXY_PATH.test(url.pathname)) throw new HttpError(404, 'This file is not available.');
+  const match = PROXY_PATH.exec(url.pathname);
+  if (!match) throw new HttpError(404, 'This file is not available.');
+  if (url.pathname.endsWith('.cabal')) {
+    const split = match[1].lastIndexOf('-');
+    const name = match[1].slice(0, split); const version = match[1].slice(split + 1);
+    const bytes = url.pathname.endsWith(`/${name}.cabal`) && await indexReady(env) ? await indexCabal(env, name, version) : null;
+    if (bytes) {
+      return new Response(request.method === 'HEAD' ? null : bytes, { headers: { 'Content-Type': 'text/plain; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=3600', 'Content-Length': String(bytes.length) } });
+    }
+  }
   const response = await fetch(`https://hackage.haskell.org${url.pathname.slice('/hackage'.length)}`, {
     method: request.method, redirect: 'manual', signal: AbortSignal.timeout(30000),
     headers: { 'User-Agent': 'aihc-hackage/0.1 (https://hackage.aihc.app)' },
@@ -260,7 +276,7 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/hackage/')) {
-      try { return await proxyHackage(request, url); } catch (error) {
+      try { return await proxyHackage(request, url, env); } catch (error) {
         if (error instanceof HttpError) return json({ error: error.message }, error.status);
         console.error(JSON.stringify({ event: 'proxy-error', message: error.message }));
         return json({ error: 'The request failed. Please try again.' }, 502);

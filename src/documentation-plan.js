@@ -1,5 +1,6 @@
 import { GENERATOR, TARGET, NAME, VERSION, MAX_SOURCE, canonical, digest, encode, validatePlan } from '../documentation/contract.js';
 import { limitedBytes } from './http.js';
+import { indexCabal, indexReady, indexVersions } from './hackage-index.js';
 
 const second = () => Math.floor(Date.now() / 1000);
 const decode = bytes => new TextDecoder('utf-8', { fatal: true }).decode(bytes);
@@ -12,6 +13,14 @@ export async function storeInput(env, kind, bytes) {
 }
 async function hackage(env, kind, name, version, fetcher) {
   if (!NAME.test(name) || (version && !VERSION.test(version))) throw new Error('The planner requested an invalid package.');
+  // The D1 copy of the Hackage index supplies version lists and Cabal files.
+  // The planner asks Hackage only for source archives, or when the copy is old or not complete.
+  if (kind !== 'source' && await indexReady(env)) {
+    if (kind === 'versions') return encode(JSON.stringify(await indexVersions(env, name)));
+    const cabal = await indexCabal(env, name, version);
+    if (!cabal) throw new Error(`Hackage could not supply cabal for ${name}-${version}.`);
+    return cabal;
+  }
   const cacheKey = `${kind}:${name}:${version || ''}`;
   const cached = await env.DB.prepare('SELECT object_key,fetched_at FROM documentation_metadata WHERE id=?').bind(cacheKey).first();
   if (cached && (kind === 'source' || cached.fetched_at > second() - 3600)) {

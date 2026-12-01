@@ -79,6 +79,11 @@ test('Cloudflare Workflows plan, cache sources, accept uploads, and verify exact
     const db = await mf.getD1Database('DB', 'site'); const bucket = await mf.getR2Bucket('CABAL', 'site');
     for (const name of (await readdir('migrations')).filter(name => name.endsWith('.sql')).sort()) await db.exec((await readFile(`migrations/${name}`, 'utf8')).replaceAll('\n', ' '));
     await bucket.put('root-cabal', rootCabal);
+    // The planner reads version lists and Cabal files from a recent copy of the Hackage index.
+    const indexRows = [['docs-sample', '0.1.0.0', rootCabal], ['docs-dep', '1.0', depCabal], ['docs-dep', '2.0', depCabal.replace('version: 1.0', 'version: 2.0')]];
+    await db.batch([...indexRows.map(([name, version, text], offset) => db.prepare(`INSERT INTO hackage_cabal (name,version,revision,index_offset,uploaded_at,sha256,cabal)
+      VALUES (?,?,0,?,0,'',?)`).bind(name, version, offset, encode(text))),
+      db.prepare('UPDATE hackage_index_state SET synced_at=?').bind(Math.floor(Date.now() / 1000))]);
     await db.prepare(`INSERT INTO releases (name,version,version_sort,synopsis,description,license,modules,metadata_key,cabal_key,sha256,imported_at)
       VALUES ('docs-sample','0.1.0.0','0001','','','','','','root-cabal',?,'2026-10-08')`).bind(rootSha).run();
     let ip = 0;
@@ -115,6 +120,7 @@ test('Cloudflare Workflows plan, cache sources, accept uploads, and verify exact
     assert.ok(plan.packages.some(pkg => pkg.name === 'aihc-base' && pkg.source === 'core'));
     assert.equal((await db.prepare('SELECT count(*) AS n FROM releases').first()).n, 1);
     assert.equal(paths.filter(path => path.includes('01-index')).length, 0);
+    assert.deepEqual(paths.filter(path => !path.endsWith('.tar.gz')), []);
     const download = async (url, hash) => url.startsWith('/builder/') ? new Uint8Array(await readFile(`public${url}`))
       : new Uint8Array(await (await request(`/objects/${hash}`)).arrayBuffer());
     const runtime = JSON.parse(await readFile('public/builder/runtime.json', 'utf8'));
