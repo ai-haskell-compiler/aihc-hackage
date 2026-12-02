@@ -159,7 +159,7 @@ export async function syncIndexChunk(env, { length, lease, fetcher = fetch, chun
         .bind(kind.name, kind.version, entry.offset, entry.mtime, await digest(entry.data), entry.data));
     } else if (kind?.kind === 'preferred') {
       statements.push(env.DB.prepare(`INSERT INTO hackage_preferred (name, ranges, index_offset) VALUES (?, ?, ?)
-        ON CONFLICT(name) DO UPDATE SET ranges=excluded.ranges, index_offset=excluded.index_offset WHERE excluded.index_offset > hackage_preferred.index_offset`)
+        ON CONFLICT(name) DO UPDATE SET ranges=excluded.ranges, index_offset=excluded.index_offset, statuses=NULL WHERE excluded.index_offset > hackage_preferred.index_offset`)
         .bind(kind.name, preferredRanges(kind.name, entry.data), entry.offset));
     }
   }
@@ -196,21 +196,57 @@ export async function indexCabal(env, name, version) {
   return row ? blob(row.cabal) : null;
 }
 
+// Return one revision of a Cabal file, or null if the index does not contain it.
+export async function indexCabalRevision(env, name, version, revision) {
+  const row = await env.DB.prepare('SELECT cabal FROM hackage_cabal WHERE name=? AND version=? AND revision=?').bind(name, version, revision).first();
+  return row ? blob(row.cabal) : null;
+}
+
+const STATUSES = ['normal', 'deprecated', 'unpreferred'];
+// Get the Hackage version statuses for packages with a new preferred-versions entry.
+// The index has one range for deprecated and unpreferred versions, so only Hackage can separate them.
+// About 1,400 packages have such an entry, and few entries change each month.
+export async function syncStatuses(env, { fetcher = fetch, limit = 50 } = {}) {
+  const pending = await env.DB.prepare('SELECT name, index_offset FROM hackage_preferred WHERE statuses IS NULL ORDER BY name LIMIT ?').bind(limit).all();
+  const statements = [];
+  for (const { name, index_offset: offset } of pending.results) {
+    const response = await fetcher(`${HACKAGE}/package/${name}.json`, { redirect: 'manual', signal: AbortSignal.timeout(15000),
+      headers: { Accept: 'application/json', 'User-Agent': USER_AGENT } });
+    let statuses = {};
+    if (response.status === 404) await response.body?.cancel();
+    else if (!response.ok) { await response.body?.cancel(); throw new Error(`Hackage returned status ${response.status} for the versions of ${name}.`); }
+    else statuses = JSON.parse(text(await limitedBytes(response, 1024 * 1024)));
+    if (!statuses || typeof statuses !== 'object' || Array.isArray(statuses)
+      || Object.entries(statuses).some(([version, status]) => !VERSION.test(version) || !STATUSES.includes(status))) {
+      throw new Error(`Hackage returned an invalid version list for ${name}.`);
+    }
+    // The offset check keeps a newer entry from the index without statuses.
+    statements.push(env.DB.prepare('UPDATE hackage_preferred SET statuses=? WHERE name=? AND index_offset=?').bind(JSON.stringify(statuses), name, offset));
+  }
+  if (statements.length) await env.DB.batch(statements);
+  return { updated: statements.length, done: pending.results.length < limit };
+}
+
 // Return the versions of a package in the format of the Hackage /package/{name}.json API.
-// The index does not separate deprecated versions from other versions outside the preferred range.
-// Both get the "unpreferred" status. The planner uses the two values in the same way.
+// Versions in the preferred range have "normal" status.
+// For other versions, the statuses that syncStatuses saved from Hackage give "deprecated" or "unpreferred".
+// Without saved statuses, these versions get "deprecated", which is the more frequent value.
 export async function indexVersions(env, name) {
   const [versions, preferred] = await env.DB.batch([
     env.DB.prepare('SELECT DISTINCT version FROM hackage_cabal WHERE name=?').bind(name),
-    env.DB.prepare('SELECT ranges FROM hackage_preferred WHERE name=?').bind(name),
+    env.DB.prepare('SELECT ranges, statuses FROM hackage_preferred WHERE name=?').bind(name),
   ]);
   const ranges = preferred.results[0]?.ranges ?? '';
+  const saved = preferred.results[0]?.statuses ? JSON.parse(preferred.results[0].statuses) : null;
   let test = versionRange(ranges);
   if (!test) {
     console.warn(JSON.stringify({ event: 'hackage-index-range', name, ranges }));
     test = () => true;
   }
   const result = {};
-  for (const { version } of versions.results.sort((a, b) => compareVersions(a.version, b.version))) result[version] = test(version) ? 'normal' : 'unpreferred';
+  for (const { version } of versions.results.sort((a, b) => compareVersions(a.version, b.version))) {
+    // A version after the saved statuses is not deprecated, because a deprecation changes the index entry.
+    result[version] = test(version) ? 'normal' : saved ? (saved[version] === 'deprecated' ? 'deprecated' : 'unpreferred') : 'deprecated';
+  }
   return result;
 }

@@ -31,6 +31,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
       return documentResponses.get(path)?.() || new Response('Missing', { status: 404 });
     }
     if (path === '/package/sample-1.2.0/sample.cabal') return new Response(revision);
+    if (path === '/package/upstream.json') return Response.json({ '1.0': 'normal' });
     if (path === '/package/sample-1.2.0/sample-1.2.0.tar.gz') return new Response(archive, { headers: { 'Content-Type': 'application/x-gzip' } });
     if (path === '/package/large-1.0/large-1.0.tar.gz') return new Response('x', { headers: { 'Content-Length': String(65 * 1024 * 1024) } });
     if (path === '/package/moved-1.0/moved-1.0.tar.gz') return new Response('', { status: 302, headers: { Location: 'https://other.test' } });
@@ -83,8 +84,13 @@ test('The Worker proxies only package archives and Cabal files from Hackage.', a
 });
 test('Imports and the Cabal proxy use a recent copy of the Hackage index.', async () => {
   const indexed = source.replace('name: sample', 'name: indexed').replace('version: 1.2.0', 'version: 3.0.0');
-  await db.prepare(`INSERT INTO hackage_cabal (name, version, revision, index_offset, uploaded_at, sha256, cabal)
-    VALUES ('indexed', '3.0.0', 0, 0, 0, '', ?)`).bind(new TextEncoder().encode(indexed)).run();
+  const older = indexed.replace('version: 3.0.0', 'version: 2.0.0');
+  const revised = older.replace('synopsis:', 'x-revision: 1\nsynopsis:');
+  const row = db.prepare(`INSERT INTO hackage_cabal (name, version, revision, index_offset, uploaded_at, sha256, cabal)
+    VALUES ('indexed', ?, ?, ?, 0, '', ?)`);
+  await db.batch([row.bind('3.0.0', 0, 0, new TextEncoder().encode(indexed)), row.bind('2.0.0', 0, 1, new TextEncoder().encode(older)),
+    row.bind('2.0.0', 1, 2, new TextEncoder().encode(revised)),
+    db.prepare("INSERT INTO hackage_preferred (name, ranges, index_offset) VALUES ('indexed', '>=3', 3)")]);
   try {
     // An old copy is not used.
     await db.prepare('UPDATE hackage_index_state SET synced_at=1').run();
@@ -96,6 +102,34 @@ test('Imports and the Cabal proxy use a recent copy of the Hackage index.', asyn
     const proxied = await mf.dispatchFetch('http://localhost/hackage/package/indexed-3.0.0/indexed.cabal');
     assert.equal(proxied.status, 200);
     assert.equal(await proxied.text(), indexed);
+    // Version lists and numbered revisions come from the copy, with the same paths as on Hackage.
+    const list = await mf.dispatchFetch('http://localhost/hackage/package/indexed.json');
+    assert.equal(list.status, 200);
+    assert.equal(list.headers.get('content-type'), 'application/json');
+    assert.deepEqual(await list.json(), { '2.0.0': 'deprecated', '3.0.0': 'normal' });
+    const head = await mf.dispatchFetch('http://localhost/hackage/package/indexed.json', { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal(head.headers.get('content-length'), String(JSON.stringify({ '2.0.0': 'deprecated', '3.0.0': 'normal' }).length));
+    const original = await mf.dispatchFetch('http://localhost/hackage/package/indexed-2.0.0/revision/0.cabal');
+    assert.equal(await original.text(), older);
+    assert.match(original.headers.get('cache-control'), /immutable/);
+    assert.equal(await (await mf.dispatchFetch('http://localhost/hackage/package/indexed-2.0.0/revision/1.cabal')).text(), revised);
+    assert.equal(await (await mf.dispatchFetch('http://localhost/hackage/package/indexed-2.0.0/indexed.cabal')).text(), revised);
+    assert.deepEqual(outboundUrls, []);
+    // Other paths do not reach Hackage.
+    for (const path of ['/hackage/package/123.json', '/hackage/package/-x.json', '/hackage/package/a/b.json', '/hackage/package/indexed-2.0.0/revision/x.cabal',
+      '/hackage/package/indexed-2.0.0/revision/1.json', '/hackage/package/indexed-2.0.0/revisions/1.cabal']) {
+      assert.equal((await mf.dispatchFetch(`http://localhost${path}`)).status, 404, path);
+    }
+    assert.deepEqual(outboundUrls, []);
+    // A package or revision that the copy does not contain comes from Hackage.
+    const upstream = await mf.dispatchFetch('http://localhost/hackage/package/upstream.json');
+    assert.equal(upstream.status, 200);
+    assert.equal(upstream.headers.get('content-type'), 'application/json');
+    assert.deepEqual(await upstream.json(), { '1.0': 'normal' });
+    assert.equal((await mf.dispatchFetch('http://localhost/hackage/package/indexed-2.0.0/revision/2.cabal')).status, 404);
+    assert.deepEqual(outboundUrls, ['https://hackage.haskell.org/package/upstream.json', 'https://hackage.haskell.org/package/indexed-2.0.0/revision/2.cabal']);
+    outboundUrls.length = 0;
     const imported = await request('/api/import', { name: 'indexed', version: '3.0.0' });
     assert.equal(imported.status, 201, JSON.stringify(imported.data));
     // Only the package documents come from Hackage.
@@ -105,7 +139,7 @@ test('Imports and the Cabal proxy use a recent copy of the Hackage index.', asyn
     assert.equal((await request('/api/import', { name: 'sample', version: '1.10.0' })).status, 201);
     assert.ok(outboundUrls.includes('https://hackage.haskell.org/package/sample-1.10.0/sample.cabal'));
   } finally {
-    await db.batch(['dependencies', 'package_documents', 'releases', 'hackage_cabal'].map(table => db.prepare(`DELETE FROM ${table} WHERE name IN ('indexed', 'sample')`)));
+    await db.batch(['dependencies', 'package_documents', 'releases', 'hackage_cabal', 'hackage_preferred'].map(table => db.prepare(`DELETE FROM ${table} WHERE name IN ('indexed', 'sample')`)));
     await db.prepare('UPDATE hackage_index_state SET synced_at=NULL').run();
     outboundCount = 0; outboundUrls.length = 0;
   }
