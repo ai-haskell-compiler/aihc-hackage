@@ -4,12 +4,13 @@ import { HttpError, json, limitedBytes } from './http.js';
 import { parseCabal } from './parser.js';
 import { contentDigest, importDocuments, documentMetadata } from './documents.js';
 import { loadStats } from './stats.js';
-import { indexCabal, indexReady } from './hackage-index.js';
+import { indexCabal, indexCabalRevision, indexReady, indexVersions } from './hackage-index.js';
 import { TAB_NAMES, cataloguePage, packagePage, statsPage, missingPackagePage, errorPage, sitemap, robots } from './pages.js';
 
 const MAX_CABAL = 1024 * 1024;
 const MAX_PROXY = 64 * 1024 * 1024;
-const PROXY_PATH = /^\/hackage\/package\/((?=[^/]{1,128}-)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*-\d{1,9}(?:\.\d{1,9})*)\/(?:\1\.tar\.gz|[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\.cabal)$/;
+const PROXY_PATH = /^\/hackage\/package\/((?=[^/]{1,128}-)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*-\d{1,9}(?:\.\d{1,9})*)\/(?:\1\.tar\.gz|[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\.cabal|revision\/(\d{1,6})\.cabal)$/;
+const VERSIONS_PATH = /^\/hackage\/package\/((?=[^/]{1,128}\.json$)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\.json$/;
 const NAME = /^(?=.{1,128}$)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/;
 const VERSION = /^(?=.{1,128}$)\d{1,9}(?:\.\d{1,9})*$/;
 const field = (metadata, name) => (metadata.fields[name] || []).join('\n');
@@ -237,22 +238,40 @@ async function renderPage(request, env, url, ctx) {
 
 // The browser shell cannot read Hackage directly, because Hackage does not send CORS headers.
 // This route gives the shell the source archive and the Cabal file of a package version.
+function indexFile(request, body, contentType, cacheControl) {
+  const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body;
+  return new Response(request.method === 'HEAD' ? null : bytes, { headers: { 'Content-Type': contentType,
+    'X-Content-Type-Options': 'nosniff', 'Cache-Control': cacheControl, 'Content-Length': String(bytes.length) } });
+}
+// The route uses the D1 copy of the Hackage index for version lists and Cabal files when the copy is recent.
+// It uses Hackage for source archives, for an old copy, and for a package or version that the copy does not contain.
+// The paths after /hackage are the same as on Hackage.
 async function proxyHackage(request, url, env) {
   if (request.method !== 'GET' && request.method !== 'HEAD') throw new HttpError(405, 'This method is not available.');
-  const match = PROXY_PATH.exec(url.pathname);
-  if (!match) throw new HttpError(404, 'This file is not available.');
-  if (url.pathname.endsWith('.cabal')) {
+  const versions = VERSIONS_PATH.exec(url.pathname);
+  const match = versions ? null : PROXY_PATH.exec(url.pathname);
+  if (!versions && !match) throw new HttpError(404, 'This file is not available.');
+  if (versions) {
+    const name = versions[1];
+    if (!name.split('-').every(part => /[A-Za-z]/.test(part))) throw new HttpError(404, 'This file is not available.');
+    const listed = await indexReady(env) ? await indexVersions(env, name) : {};
+    if (Object.keys(listed).length) return indexFile(request, JSON.stringify(listed), 'application/json', 'public, max-age=600');
+  } else if (url.pathname.endsWith('.cabal')) {
     const split = match[1].lastIndexOf('-');
     const name = match[1].slice(0, split); const version = match[1].slice(split + 1);
-    const bytes = url.pathname.endsWith(`/${name}.cabal`) && await indexReady(env) ? await indexCabal(env, name, version) : null;
-    if (bytes) {
-      return new Response(request.method === 'HEAD' ? null : bytes, { headers: { 'Content-Type': 'text/plain; charset=utf-8',
-        'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=3600', 'Content-Length': String(bytes.length) } });
+    const revision = match[2];
+    if (revision !== undefined) {
+      const bytes = await indexReady(env) ? await indexCabalRevision(env, name, version, Number(revision)) : null;
+      // A numbered revision does not change.
+      if (bytes) return indexFile(request, bytes, 'text/plain; charset=utf-8', 'public, max-age=31536000, immutable');
+    } else {
+      const bytes = url.pathname.endsWith(`/${name}.cabal`) && await indexReady(env) ? await indexCabal(env, name, version) : null;
+      if (bytes) return indexFile(request, bytes, 'text/plain; charset=utf-8', 'public, max-age=3600');
     }
   }
   const response = await fetch(`https://hackage.haskell.org${url.pathname.slice('/hackage'.length)}`, {
     method: request.method, redirect: 'manual', signal: AbortSignal.timeout(30000),
-    headers: { 'User-Agent': 'aihc-hackage/0.1 (https://hackage.aihc.app)' },
+    headers: { 'User-Agent': 'aihc-hackage/0.1 (https://hackage.aihc.app)', Accept: versions ? 'application/json' : '*/*' },
   });
   if (response.status === 404) throw new HttpError(404, 'Hackage does not have this file.');
   if (!response.ok) { await response.body?.cancel(); throw new HttpError(502, 'Hackage did not return the file.'); }
@@ -265,7 +284,7 @@ async function proxyHackage(request, url, env) {
     length += chunk.length;
     if (length > MAX_PROXY) controller.error(new Error('The file exceeds the size limit.')); else controller.enqueue(chunk);
   } });
-  const headers = { 'Content-Type': url.pathname.endsWith('.cabal') ? 'text/plain; charset=utf-8' : 'application/gzip',
+  const headers = { 'Content-Type': versions ? 'application/json' : url.pathname.endsWith('.cabal') ? 'text/plain; charset=utf-8' : 'application/gzip',
     'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=3600' };
   const size = response.headers.get('content-length');
   if (size) headers['Content-Length'] = size;

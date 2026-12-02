@@ -142,6 +142,7 @@ If the index has no new entries, the instance stops.
 Otherwise, the instance requests the new bytes with HTTP range requests of at most 4 MiB.
 Each step writes the complete entries in one range and then saves the new position.
 The sync stops with an error if the index becomes shorter.
+After the index entries, the sync gets the Hackage statuses for at most 50 packages in each step.
 
 The first sync reads the complete index of about 1 GB in about 250 steps.
 It does not need a separate script.
@@ -157,9 +158,31 @@ Thus, a stopped sync does not give old data for more than three hours.
 
 The planner gets version lists from the `hackage_cabal` and `hackage_preferred` tables.
 A version in the preferred range has `normal` status.
-Other versions have `unpreferred` status.
-The index does not separate deprecated versions from unpreferred versions.
-The planner uses the two values in the same way.
+A version outside the range has `deprecated` or `unpreferred` status on Hackage.
+The index has one range for both, so the range cannot separate them.
+Thus, the sync gets `/package/{name}.json` from Hackage for each package with a new `preferred-versions` entry.
+The `statuses` column of `hackage_preferred` keeps this answer.
+About 1,400 packages have an entry, and few entries change each month.
+If the statuses are not available yet, versions outside the range get `deprecated` status.
+In a sample of 15 packages, this value was correct for 13 packages.
+
+### Public routes
+
+Other programs, such as the AIHC compiler, can use the copy instead of Hackage.
+Each route has the same path as on Hackage, after the `/hackage` prefix.
+Replace `https://hackage.haskell.org` with `https://hackage.aihc.app/hackage`.
+
+| Route | Content | Cache time |
+| --- | --- | --- |
+| `/hackage/package/{name}.json` | The version list | 10 minutes |
+| `/hackage/package/{name}-{version}/{name}.cabal` | The newest Cabal file revision | One hour |
+| `/hackage/package/{name}-{version}/revision/{n}.cabal` | Cabal file revision `n` | One year |
+| `/hackage/package/{name}-{version}/{name}-{version}.tar.gz` | The source archive from Hackage | One hour |
+
+The routes use the copy only when it is recent.
+If the copy is not recent, or if it does not contain the package or version, the routes get the file from Hackage.
+Thus, a package that a maintainer uploaded after the last sync is available immediately.
+A missing file gives status 404.
 
 The copy does not contain READMEs, changelogs, or source archives.
 These files still come from Hackage.
@@ -361,8 +384,8 @@ The command does not read standard input.
 The `hackage-get NAME-VERSION` shell command downloads a package source archive and unpacks it in the current directory.
 It uses the Worker route `/hackage/package/NAME-VERSION/NAME-VERSION.tar.gz`.
 Hackage does not send CORS headers, so the browser cannot request it directly.
-The route accepts GET and HEAD requests for source archives and Cabal files only.
-The route supplies Cabal files from the recent copy of the Hackage index when possible.
+The route accepts GET and HEAD requests for source archives, Cabal files, and version lists only.
+The route supplies Cabal files and version lists from the recent copy of the Hackage index when possible.
 It rejects redirects and files above 64 MiB.
 It does not serve the Hackage index.
 

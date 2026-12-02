@@ -1,9 +1,11 @@
 import { WorkflowEntrypoint } from 'cloudflare:workers';
-import { acquireLease, markSynced, readIndexLength, releaseLease, syncIndexChunk } from './hackage-index.js';
+import { acquireLease, markSynced, readIndexLength, releaseLease, syncIndexChunk, syncStatuses } from './hackage-index.js';
 
 // The first sync reads the complete index of about 1 GB in about 250 steps.
 // Later syncs read only the new entries, usually in one step.
 const MAX_CHUNKS = 400;
+// The first sync gets the statuses of about 1,400 packages in about 30 steps.
+const MAX_STATUS_STEPS = 100;
 const RETRIES = { retries: { limit: 5, delay: '30 seconds', backoff: 'exponential' }, timeout: '5 minutes' };
 
 export class HackageIndexWorkflow extends WorkflowEntrypoint {
@@ -18,8 +20,14 @@ export class HackageIndexWorkflow extends WorkflowEntrypoint {
         const result = await step.do(`chunk-${index}`, RETRIES, async () => syncIndexChunk(this.env, { length, lease }));
         entries += result.entries;
         if (result.done) {
-          await step.do('synced', async () => markSynced(this.env));
-          return { offset: result.offset, entries };
+          for (let page = 0; page < MAX_STATUS_STEPS; page++) {
+            const statuses = await step.do(`statuses-${page}`, RETRIES, async () => syncStatuses(this.env));
+            if (statuses.done) {
+              await step.do('synced', async () => markSynced(this.env));
+              return { offset: result.offset, entries };
+            }
+          }
+          return { offset: result.offset, entries, done: false };
         }
       }
       return { entries, done: false };

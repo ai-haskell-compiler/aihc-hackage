@@ -4,8 +4,8 @@ import { readFile, readdir } from 'node:fs/promises';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { tar } from './helpers/documentation.mjs';
 import {
-  acquireLease, classifyEntry, compareVersions, indexCabal, indexReady, indexVersions, parseIndexEntries, preferredRanges,
-  readIndexLength, releaseLease, syncIndexChunk, markSynced, versionRange,
+  acquireLease, classifyEntry, compareVersions, indexCabal, indexCabalRevision, indexReady, indexVersions, parseIndexEntries, preferredRanges,
+  readIndexLength, releaseLease, syncIndexChunk, syncStatuses, markSynced, versionRange,
 } from '../src/hackage-index.js';
 
 const decode = bytes => new TextDecoder().decode(bytes);
@@ -16,11 +16,13 @@ const withEnd = (...parts) => Buffer.concat([...parts, new Uint8Array(1024)]);
 
 // Serve snapshot.json and range requests for an index in memory.
 function hackage() {
-  const server = { index: tar([]), requests: [] };
+  const server = { index: tar([]), requests: [], statuses: {} };
   server.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
     server.requests.push({ path, range: init.headers?.Range });
     if (path === '/snapshot.json') return Response.json({ signed: { meta: { '<repo>/01-index.tar': { length: server.index.length } } } });
+    const versions = /^\/package\/([^/]+)\.json$/.exec(path);
+    if (versions) return server.statuses[versions[1]] ? Response.json(server.statuses[versions[1]]) : new Response(null, { status: 404 });
     if (path !== '/01-index.tar') return new Response(null, { status: 404 });
     const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(init.headers.Range).map(Number);
     const last = Math.min(end, server.index.length - 1);
@@ -104,8 +106,27 @@ test('The sync copies the Hackage index in chunks and reads only new entries lat
     assert.match(decode(await indexCabal(env, 'foo', '1.0')), /x-revision: 1/);
     assert.deepEqual(await indexCabal(env, 'foo', '2.0'), latin1);
     assert.equal(await indexCabal(env, 'foo', '3.0'), null);
-    assert.deepEqual(await indexVersions(env, 'foo'), { '1.0': 'normal', '2.0': 'unpreferred' });
+    assert.doesNotMatch(decode(await indexCabalRevision(env, 'foo', '1.0', 0)), /x-revision/);
+    assert.match(decode(await indexCabalRevision(env, 'foo', '1.0', 1)), /x-revision: 1/);
+    assert.equal(await indexCabalRevision(env, 'foo', '1.0', 2), null);
+    assert.deepEqual(await indexVersions(env, 'foo'), { '1.0': 'normal', '2.0': 'deprecated' });
     assert.deepEqual(await indexVersions(env, 'missing'), {});
+    // Hackage separates unpreferred versions from deprecated versions. The index does not.
+    server.statuses.foo = { '1.0': 'normal', '2.0': 'unpreferred' };
+    server.requests.length = 0;
+    assert.deepEqual(await syncStatuses(env, { fetcher: server.fetch }), { updated: 1, done: true });
+    assert.deepEqual(server.requests.map(request => request.path), ['/package/foo.json']);
+    assert.deepEqual(await indexVersions(env, 'foo'), { '1.0': 'normal', '2.0': 'unpreferred' });
+    assert.deepEqual(await syncStatuses(env, { fetcher: server.fetch }), { updated: 0, done: true });
+    server.statuses.foo = { '1.0': 'normal', '2.0': 'deprecated' };
+    await DB.prepare("UPDATE hackage_preferred SET statuses=NULL WHERE name='foo'").run();
+    await syncStatuses(env, { fetcher: server.fetch });
+    assert.deepEqual(await indexVersions(env, 'foo'), { '1.0': 'normal', '2.0': 'deprecated' });
+    server.statuses.foo = { '1.0': 'invalid' };
+    await DB.prepare("UPDATE hackage_preferred SET statuses=NULL WHERE name='foo'").run();
+    await assert.rejects(syncStatuses(env, { fetcher: server.fetch }), /invalid version list/);
+    server.statuses.foo = { '1.0': 'normal', '2.0': 'deprecated' };
+    await syncStatuses(env, { fetcher: server.fetch });
 
     // New uploads replace the end blocks. The next sync requests only the new bytes.
     const offset = first.at(-1).offset;
@@ -115,6 +136,8 @@ test('The sync copies the Hackage index in chunks and reads only new entries lat
     assert.deepEqual(server.requests.map(request => request.range).filter(Boolean), [`bytes=${offset}-${server.index.length - 1}`]);
     assert.equal(second[0].entries, 1);
     assert.deepEqual(await indexVersions(env, 'foo'), { '1.0': 'normal', '2.0': 'normal', '3.0': 'normal' });
+    // A new preferred-versions entry removes the saved statuses.
+    assert.equal((await DB.prepare("SELECT statuses FROM hackage_preferred WHERE name='foo'").first()).statuses, null);
 
     // A sync with no new entries does not request the index.
     server.requests.length = 0;
